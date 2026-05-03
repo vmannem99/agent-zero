@@ -175,6 +175,85 @@ def detect_pitcher_change(game_pk, probable_pitchers):
     return changes
 
 
+def get_team_recent_stats(team_id, days=14, end_date=None):
+    """
+    Aggregated team hitting + pitching stats over the last N days.
+    Returns dict with 'hitting' and 'pitching' sub-dicts (raw MLB stat fields).
+    Key fields: hitting.runs, hitting.gamesPlayed, pitching.earnedRuns, pitching.inningsPitched.
+    """
+    if end_date is None:
+        end_date = datetime.date.today()
+    elif isinstance(end_date, str):
+        end_date = datetime.date.fromisoformat(end_date)
+    start_date = end_date - datetime.timedelta(days=days)
+
+    result = {
+        "team_id": team_id,
+        "start": start_date.isoformat(),
+        "end": end_date.isoformat(),
+    }
+    for group in ("hitting", "pitching"):
+        data = _get(f"/teams/{team_id}/stats", params={
+            "stats": "byDateRange",
+            "group": group,
+            "startDate": start_date.isoformat(),
+            "endDate": end_date.isoformat(),
+            "season": end_date.year,
+        })
+        splits = data.get("stats", [{}])[0].get("splits", [])
+        result[group] = splits[0].get("stat", {}) if splits else {}
+
+    return result
+
+
+def get_pitcher_season_stats(player_id, season=None):
+    """
+    Season-long pitching stats for a starter.
+    Key fields: era, whip, strikeOuts, baseOnBalls, homeRuns, inningsPitched, gamesStarted.
+    """
+    if season is None:
+        season = datetime.date.today().year
+
+    data = _get(f"/people/{player_id}/stats", params={
+        "stats": "season",
+        "group": "pitching",
+        "season": season,
+    })
+    splits = data.get("stats", [{}])[0].get("splits", [])
+    return splits[0].get("stat", {}) if splits else {}
+
+
+def get_pitcher_recent_starts(player_id, n=3, season=None):
+    """
+    Most recent N starts (gamesStarted > 0) with per-outing pitching line.
+    Sorted newest first.
+    """
+    if season is None:
+        season = datetime.date.today().year
+
+    data = _get(f"/people/{player_id}/stats", params={
+        "stats": "gameLog",
+        "group": "pitching",
+        "season": season,
+    })
+    splits = data.get("stats", [{}])[0].get("splits", [])
+    starts = [s for s in splits if s.get("stat", {}).get("gamesStarted", 0) > 0]
+    starts.sort(key=lambda s: s.get("date", ""), reverse=True)
+    return [
+        {
+            "date": s.get("date"),
+            "opponent": s.get("opponent", {}).get("name"),
+            "ip": s.get("stat", {}).get("inningsPitched"),
+            "er": s.get("stat", {}).get("earnedRuns"),
+            "k": s.get("stat", {}).get("strikeOuts"),
+            "bb": s.get("stat", {}).get("baseOnBalls"),
+            "hr": s.get("stat", {}).get("homeRuns"),
+            "era": s.get("stat", {}).get("era"),
+        }
+        for s in starts[:n]
+    ]
+
+
 def get_transactions(date=None):
     """
     Returns transactions (injuries, IL moves, call-ups) for a given date.

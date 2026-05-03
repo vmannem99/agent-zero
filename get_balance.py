@@ -3,10 +3,10 @@ import os
 import sys
 from dotenv import load_dotenv
 
-clients_dir = os.path.join(os.path.dirname(__file__), "src/clients")
-sys.path.insert(0, clients_dir)
-load_dotenv(os.path.join(clients_dir, ".env"))
-os.chdir(clients_dir)  # so VM.pem relative path resolves
+root_dir = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(root_dir, "src/clients"))
+load_dotenv(os.path.join(root_dir, ".env"))
+os.chdir(root_dir)  # so MarketMakerVM.pem relative path resolves
 
 from kalshi_client import KalshiClient
 

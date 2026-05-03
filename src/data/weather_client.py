@@ -3,7 +3,7 @@ import os
 import datetime
 from dotenv import load_dotenv
 
-load_dotenv(os.path.join(os.path.dirname(__file__), "../../src/clients/.env"))
+load_dotenv(os.path.join(os.path.dirname(__file__), "../../.env"))
 
 BASE_URL = "https://api.openweathermap.org/data/2.5"
 
@@ -175,8 +175,7 @@ def _deg_to_cardinal(deg):
 
 
 if __name__ == "__main__":
-    venues = ["Wrigley Field", "Yankee Stadium", "Chase Field"]
-    for venue in venues:
+    for venue in BALLPARKS:
         weather = get_weather_for_venue(venue)
         edge = assess_weather_edge(weather)
         print(f"\n{venue}:")
