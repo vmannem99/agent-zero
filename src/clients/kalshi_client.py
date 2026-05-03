@@ -13,11 +13,7 @@ class KalshiClient:
         self.api_key_id = os.getenv('KALSHI_KEY_ID')
         self.private_key_path = os.getenv('KALSHI_PRIVATE_KEY_PATH')
         self.env = os.getenv('KALSHI_ENVIRONMENT', 'demo').lower()
-        
-        if self.env == 'prod':
-            self.base_url = 'https://trading-api.kalshi.com'
-        else:
-            self.base_url = 'https://demo-api.kalshi.co'
+        self.base_url = 'https://api.elections.kalshi.com'
             
         self.private_key = self._load_private_key()
 
