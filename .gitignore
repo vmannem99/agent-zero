@@ -60,6 +60,10 @@ cover/
 local_settings.py
 db.sqlite3
 db.sqlite3-journal
+data/*.db
+data/*.db-journal
+data/*.csv
+data/*.pkl
 
 # Flask stuff:
 instance/
@@ -218,3 +222,6 @@ __marimo__/
 .streamlit/secrets.toml
 
 *.pem
+
+# Personal bet tracker — local-only data
+bets/bets.json
