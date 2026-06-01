@@ -49,31 +49,63 @@ def _game_rows(away, home, money, spreads, totals):
     return rows
 
 
-def print_lines(date):
-    c = KalshiClient()
-    money = c.get_mlb_winner_markets(date)
-    totals = c.get_mlb_total_markets(date)
-    spreads = c.get_mlb_spread_markets(date)
+def _game_block(away, home, money, spreads, totals):
+    """One game's table as a string (header + rows), or None if no markets."""
+    rows = _game_rows(away, home, money, spreads, totals)
+    if not rows:
+        return None
+    tw = max(len("market"), max(len(r[0]) for r in rows))
+    sw = max(len("selection"), max(len(r[1]) for r in rows))
+    out = [f"{away} @ {home}",
+           f"  {'market':<{tw}}  {'selection':<{sw}}  {'bid':>4}  {'ask':>4}  {'last':>4}",
+           f"  {'-'*tw}  {'-'*sw}  {'-'*4}  {'-'*4}  {'-'*4}"]
+    for market, sel, m in rows:
+        out.append(f"  {market:<{tw}}  {sel:<{sw}}  "
+                   f"{_cell(m, 'yes_bid'):>4}  {_cell(m, 'yes_ask'):>4}  {_cell(m, 'last_price'):>4}")
+    return "\n".join(out)
 
+
+def _fetch(date):
+    c = KalshiClient()
+    return (c.get_mlb_winner_markets(date),
+            c.get_mlb_total_markets(date),
+            c.get_mlb_spread_markets(date))
+
+
+def print_lines(date):
+    money, totals, spreads = _fetch(date)
     games = sorted(set(money) | set(totals) | set(spreads))
     print(f"\nKalshi MLB lines for {date}  ({len(games)} games)   [YES prices in ¢]")
     if not games:
         print("  no open markets")
         return
-
     for away, home in games:
-        rows = _game_rows(away, home, money, spreads, totals)
-        print(f"\n{away} @ {home}")
-        if not rows:
-            print("  (no markets)")
+        block = _game_block(away, home, money, spreads, totals)
+        print("\n" + (block or f"{away} @ {home}\n  (no markets)"))
+
+
+def notify_lines(date):
+    """Send the lines to the configured webhook, packing game tables into
+    code-block messages under Discord's 2000-char limit."""
+    import notify
+    money, totals, spreads = _fetch(date)
+    games = sorted(set(money) | set(totals) | set(spreads))
+    notify.send(f"⚾ Kalshi MLB lines for {date} ({len(games)} games) — YES bid/ask in ¢")
+    if not games:
+        return
+    LIMIT = 1800
+    buf, size = [], 0
+    for away, home in games:
+        block = _game_block(away, home, money, spreads, totals)
+        if not block:
             continue
-        tw = max(len("market"), max(len(r[0]) for r in rows))
-        sw = max(len("selection"), max(len(r[1]) for r in rows))
-        print(f"  {'market':<{tw}}  {'selection':<{sw}}  {'bid':>4}  {'ask':>4}  {'last':>4}")
-        print(f"  {'-'*tw}  {'-'*sw}  {'-'*4}  {'-'*4}  {'-'*4}")
-        for market, sel, m in rows:
-            print(f"  {market:<{tw}}  {sel:<{sw}}  "
-                  f"{_cell(m, 'yes_bid'):>4}  {_cell(m, 'yes_ask'):>4}  {_cell(m, 'last_price'):>4}")
+        if buf and size + len(block) + 2 > LIMIT:
+            notify.send("```\n" + "\n\n".join(buf) + "\n```")
+            buf, size = [], 0
+        buf.append(block)
+        size += len(block) + 2
+    if buf:
+        notify.send("```\n" + "\n\n".join(buf) + "\n```")
 
 
 def main():
@@ -81,8 +113,14 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("date", nargs="?", default=None, help="YYYY-MM-DD (default: today)")
+    p.add_argument("--notify", action="store_true",
+                   help="Send the lines to the NOTIFY_* webhook (Discord/Slack) instead of printing.")
     args = p.parse_args()
-    print_lines(args.date or datetime.date.today().isoformat())
+    date = args.date or datetime.date.today().isoformat()
+    if args.notify:
+        notify_lines(date)
+    else:
+        print_lines(date)
 
 
 if __name__ == "__main__":
