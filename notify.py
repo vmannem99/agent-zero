@@ -24,9 +24,14 @@ def send(message):
     kind = (os.getenv("NOTIFY_KIND") or "discord").lower()
     key = "text" if kind == "slack" else "content"   # Discord uses "content"
     message = (message or "").strip()[:1900]          # Discord caps at 2000 chars
+    url = url.replace("discordapp.com", "discord.com")  # legacy domain → canonical
     data = json.dumps({key: message}).encode()
     req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}
+        url, data=data, headers={
+            "Content-Type": "application/json",
+            # Discord/Cloudflare 403s the default Python-urllib User-Agent.
+            "User-Agent": "agent-zero/1.0",
+        },
     )
     try:
         urllib.request.urlopen(req, timeout=15)
