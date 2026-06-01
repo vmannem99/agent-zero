@@ -1,5 +1,6 @@
 import base64
 import datetime
+import re
 import requests
 import os
 from dotenv import load_dotenv
@@ -188,6 +189,67 @@ class KalshiClient:
                 home = next((c for c in codes if c != away), None)
                 if away and home:
                     out[(away, home)] = markets
+        return out
+
+    @staticmethod
+    def _mlb_event_prefix(series, date_str):
+        d = datetime.date.fromisoformat(date_str)
+        return f"{series}-{d.strftime('%y%b%d').upper()}"  # e.g. KXMLBTOTAL-26JUN01
+
+    @staticmethod
+    def _parse_matchup(sub_title):
+        """'LAD vs AZ (Jun 1)' -> ('LAD', 'AZ') = (away, home), or None."""
+        m = re.match(r"\s*([A-Z0-9]+)\s+vs\s+([A-Z0-9]+)", sub_title or "")
+        return (m.group(1), m.group(2)) if m else None
+
+    def get_mlb_total_markets(self, date_str):
+        """Map (away_code, home_code) → {'event_ticker': str, 'over': {line: market}}
+        for KXMLBTOTAL (total runs) on a date.
+
+        Each market's YES is "Over <line> runs scored"; the under is the NO side.
+        line is the float strike (e.g. 7.5). Markets carry yes_ask/yes_bid/last_price.
+        """
+        prefix = self._mlb_event_prefix("KXMLBTOTAL", date_str)
+        events = self.get_events(series_ticker="KXMLBTOTAL", status="open", with_nested_markets=True)
+        out = {}
+        for e in events:
+            if not (e.get("event_ticker") or "").startswith(prefix):
+                continue
+            teams = self._parse_matchup(e.get("sub_title", ""))
+            if not teams:
+                continue
+            over = {}
+            for m in e.get("markets", []) or []:
+                strike = m.get("floor_strike")
+                if strike is not None:
+                    over[float(strike)] = m
+            out[teams] = {"event_ticker": e.get("event_ticker"), "over": over}
+        return out
+
+    def get_mlb_spread_markets(self, date_str):
+        """Map (away_code, home_code) → {'event_ticker': str, 'lines': {(team, line): market}}
+        for KXMLBSPREAD (run line) on a date.
+
+        Each market's YES is "<team> wins by over <line> runs"; team is the Kalshi
+        code, line the float strike (e.g. 1.5). Markets carry yes_ask/yes_bid.
+        """
+        prefix = self._mlb_event_prefix("KXMLBSPREAD", date_str)
+        events = self.get_events(series_ticker="KXMLBSPREAD", status="open", with_nested_markets=True)
+        out = {}
+        for e in events:
+            if not (e.get("event_ticker") or "").startswith(prefix):
+                continue
+            teams = self._parse_matchup(e.get("sub_title", ""))
+            if not teams:
+                continue
+            lines = {}
+            for m in e.get("markets", []) or []:
+                suffix = (m.get("ticker") or "").rsplit("-", 1)[-1]  # e.g. 'AZ4'
+                team = re.sub(r"\d+$", "", suffix)                   # strip line index → 'AZ'
+                strike = m.get("floor_strike")
+                if team and strike is not None:
+                    lines[(team, float(strike))] = m
+            out[teams] = {"event_ticker": e.get("event_ticker"), "lines": lines}
         return out
 
     def get_markets(self, series_ticker=None, event_ticker=None, status="open", limit=200):

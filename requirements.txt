@@ -1,0 +1,4 @@
+scipy
+requests
+python-dotenv
+cryptography

@@ -1,0 +1,8 @@
+# 1. Review yesterday's P&L from the log (needs yesterday's --log run)
+python review.py $(date -v-1d +%F) --from-log
+
+# 2. Run and log today's predictions
+python predict.py --log
+
+# 3. Get today's plays (game, pick, units)
+python review.py $(date +%F) --plays
