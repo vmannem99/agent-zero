@@ -393,14 +393,22 @@ def plays_from_log(date):
 
     plays = []
     for rec in recs:
-        units = rec.get("bet_units") or 0
-        if units <= 0:
-            continue
         away_code = rec.get("away_code") or rec["away_team"][:3].upper()
         home_code = rec.get("home_code") or rec["home_team"][:3].upper()
-        pick = home_code if rec.get("bet_side") == "home" else away_code
-        plays.append({"game": f"{away_code} @ {home_code}", "pick": pick,
-                      "units": units, "edge": rec.get("run_edge") or 0})
+        game = f"{away_code} @ {home_code}"
+        # Moneyline play
+        units = rec.get("bet_units") or 0
+        if units > 0:
+            pick = home_code if rec.get("bet_side") == "home" else away_code
+            plays.append({"game": game, "pick": pick,
+                          "units": units, "edge": rec.get("run_edge") or 0})
+        # Totals (over/under) play
+        t_units = rec.get("total_units") or 0
+        if t_units > 0:
+            tag = "O" if rec.get("total_side") == "over" else "U"
+            pick = f"{tag}{rec.get('total_line'):g}"
+            plays.append({"game": game, "pick": pick,
+                          "units": t_units, "edge": rec.get("total_edge") or 0})
     plays.sort(key=lambda p: (p["units"], p["edge"]), reverse=True)
 
     print(f"\nPlays for {date} (from log)")
@@ -408,12 +416,13 @@ def plays_from_log(date):
         print("  no plays (no game cleared the bet threshold)")
         return plays
     gw = max(len("game"), max(len(p["game"]) for p in plays))
-    print("=" * (gw + 18))
-    print(f"  {'game':<{gw}}  {'pick':>4}  {'units':>5}")
-    print(f"  {'-'*gw}  {'-'*4}  {'-'*5}")
+    pw = max(len("pick"), max(len(p["pick"]) for p in plays))
+    print("=" * (gw + pw + 14))
+    print(f"  {'game':<{gw}}  {'pick':>{pw}}  {'units':>5}")
+    print(f"  {'-'*gw}  {'-'*pw}  {'-'*5}")
     for p in plays:
-        print(f"  {p['game']:<{gw}}  {p['pick']:>4}  {p['units']}u")
-    print(f"  {'-'*gw}  {'-'*4}  {'-'*5}")
+        print(f"  {p['game']:<{gw}}  {p['pick']:>{pw}}  {p['units']}u")
+    print(f"  {'-'*gw}  {'-'*pw}  {'-'*5}")
     print(f"  total: {sum(p['units'] for p in plays)}u across {len(plays)} plays")
     return plays
 

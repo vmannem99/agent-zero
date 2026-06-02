@@ -115,6 +115,16 @@ RUN_EDGE_LADDER = [
 ]
 MIN_RUN_EDGE = RUN_EDGE_LADDER[-1][0]
 
+# Totals (over/under) sizing, in RUNS: our projected total minus the market's
+# implied total. Separate ladder so it's tunable independently of moneylines.
+TOTAL_EDGE_LADDER = [
+    (2.5, 4),
+    (2.0, 3),
+    (1.5, 2),
+    (1.0, 1),   # minimum total-run edge to bet
+]
+MIN_TOTAL_EDGE = TOTAL_EDGE_LADDER[-1][0]
+
 # --log writes one JSON file of the day's predictions here for later review.
 LOG_DIR = os.path.join(os.path.dirname(__file__), "logs")
 
@@ -392,6 +402,68 @@ def run_edge(r, side):
     return edge_home if side == "home" else -edge_home
 
 
+def _price_cents(m, field):
+    """Read a Kalshi `<field>_dollars` price as integer cents, or None."""
+    v = (m or {}).get(field + "_dollars")
+    if v in (None, ""):
+        return None
+    try:
+        return round(float(v) * 100)
+    except (TypeError, ValueError):
+        return None
+
+
+def _over_prob(m):
+    """Market-implied P(Over) for a totals market = YES mid price, or None."""
+    b, a = _price_cents(m, "yes_bid"), _price_cents(m, "yes_ask")
+    if a is not None and b is not None:
+        return (a + b) / 200.0
+    if a is not None:
+        return a / 100.0
+    if b is not None:
+        return b / 100.0
+    last = _price_cents(m, "last_price")
+    return last / 100.0 if last else None
+
+
+def _market_implied_total(over_markets):
+    """Total the market implies = the line where P(Over) crosses 0.5, found by
+    interpolating across the posted Over lines. None if it can't be bracketed."""
+    pts = sorted((line, _over_prob(m)) for line, m in over_markets.items()
+                 if _over_prob(m) is not None)
+    for (l1, p1), (l2, p2) in zip(pts, pts[1:]):
+        # P(Over) decreases as the line rises; find the 0.5 crossing.
+        if (p1 - 0.5) * (p2 - 0.5) <= 0 and p1 != p2:
+            return l1 + (p1 - 0.5) / (p1 - p2) * (l2 - l1)
+    return None
+
+
+def total_play(r):
+    """Over/under play from the run-edge on the projected total.
+
+    edge = model total (μ_home+μ_away) − market-implied total. Positive → Over.
+    Returns {side, line, edge, units, ask, market_total} or None if there's no
+    usable Kalshi total market for the game.
+    """
+    over_markets = r.get("kalshi_total") or {}
+    total_mu = r.get("total_mu")
+    if not over_markets or not total_mu:
+        return None
+    market_total = _market_implied_total(over_markets)
+    if market_total is None:
+        return None
+    edge = total_mu - market_total
+    side = "over" if edge >= 0 else "under"
+    line = min(over_markets, key=lambda L: abs(L - market_total))  # bet the main line
+    m = over_markets[line]
+    ask = _price_cents(m, "yes_ask") if side == "over" else _price_cents(m, "no_ask")
+    return {
+        "side": side, "line": line, "edge": abs(edge),
+        "units": _units_for_total_edge(abs(edge)),
+        "ask": ask, "market_total": market_total,
+    }
+
+
 def predict_game(g, season, use_agent=True):
     home_lineup = predict_lineup(g["home_team_id"], g["date"])
     away_lineup = predict_lineup(g["away_team_id"], g["date"])
@@ -498,6 +570,16 @@ def print_game(r):
             print(f"  run edge: +{bet_edge:.1f}r on {bet_team}  (below {MIN_RUN_EDGE}r, no bet)")
     else:
         print(f"  run diff (home):  model {model_diff:+.1f}   kalshi —")
+
+    tp = total_play(r)
+    if tp is not None:
+        label = f"{tp['side']} {tp['line']:g}"
+        if tp["units"]:
+            print(f"  total: model {total_mu:.1f} vs mkt {tp['market_total']:.1f}  "
+                  f"→ {label} +{tp['edge']:.1f}r  {tp['units']}u")
+        else:
+            print(f"  total: model {total_mu:.1f} vs mkt {tp['market_total']:.1f}  "
+                  f"(+{tp['edge']:.1f}r, below {MIN_TOTAL_EDGE}r)")
     print()
 
 
@@ -508,6 +590,23 @@ def _fetch_kalshi_winner_markets(date):
     except Exception as e:
         print(f"  (Kalshi lookup failed: {type(e).__name__}: {e})\n")
         return {}
+
+
+def _fetch_kalshi_total_markets(date):
+    """Returns dict (away_code, home_code) → {'over': {line: market}}, or {} on failure."""
+    try:
+        return KalshiClient().get_mlb_total_markets(date)
+    except Exception as e:
+        print(f"  (Kalshi totals lookup failed: {type(e).__name__}: {e})\n")
+        return {}
+
+
+def _attach_kalshi_total(r, total_markets):
+    g = r["game"]
+    entry = total_markets.get((KALSHI_TEAM_CODE.get(g["away_team_id"]),
+                               KALSHI_TEAM_CODE.get(g["home_team_id"])))
+    if entry:
+        r["kalshi_total"] = entry.get("over", {})
 
 
 def _attach_kalshi(r, kalshi_markets):
@@ -566,6 +665,13 @@ def _units_for_run_edge(edge_runs):
     return 0
 
 
+def _units_for_total_edge(edge_runs):
+    for threshold, units in TOTAL_EDGE_LADDER:
+        if edge_runs >= threshold:
+            return units
+    return 0
+
+
 def _fetch_bankroll():
     """Current Kalshi balance in dollars, or None on failure."""
     try:
@@ -576,18 +682,25 @@ def _fetch_bankroll():
 
 
 def print_recommended_plays(results):
-    plays = []
+    # Unified play list: moneyline (run edge) + totals (over/under run edge).
+    plays = []  # {label, ask, edge, units}
     for r in results:
         for pk in _collect_picks(r):
             if pk["run_edge"] is None or pk["run_edge"] < MIN_RUN_EDGE or pk["ask"] is None:
                 continue
-            plays.append(pk)
-    plays.sort(key=lambda p: p["run_edge"], reverse=True)
+            plays.append({"label": pk["team"], "ask": pk["ask"],
+                          "edge": pk["run_edge"], "units": _units_for_run_edge(pk["run_edge"])})
+        tp = total_play(r)
+        if tp and tp["units"] and tp["ask"]:
+            plays.append({"label": f"{tp['side']} {tp['line']:g}", "ask": tp["ask"],
+                          "edge": tp["edge"], "units": tp["units"]})
+    plays = [p for p in plays if p["units"] > 0]
+    plays.sort(key=lambda p: p["edge"], reverse=True)
     if not plays:
         return
 
     # Dynamic unit size: bankroll / total units = "bet the whole bankroll across plays."
-    total_units = sum(_units_for_run_edge(p["run_edge"]) for p in plays) or 1
+    total_units = sum(p["units"] for p in plays) or 1
     bankroll = _fetch_bankroll()
     if bankroll is not None and bankroll > 0:
         unit_size = bankroll / total_units
@@ -599,21 +712,20 @@ def print_recommended_plays(results):
     print("=" * 92)
     print(f"RECOMMENDED PLAYS — 1 unit = ${unit_size:,.2f}   ({source})   [edge in runs]")
     print("=" * 92)
-    name_w = max(len(p["team"]) for p in plays)
+    name_w = max(len(p["label"]) for p in plays)
     sum_units = 0
     total_cost = 0.0
     total_payout = 0.0
     for p in plays:
-        units = _units_for_run_edge(p["run_edge"])
-        ask = p["ask"]
+        units, ask = p["units"], p["ask"]
         cost = units * unit_size
         payout = cost / (ask / 100.0)        # gross payout if YES wins
         profit = payout - cost               # net winnings if YES wins
         sum_units += units
         total_cost += cost
         total_payout += payout
-        print(f"  {p['team']:<{name_w}}   {units}u  cost ${cost:>9,.2f}   "
-              f"ask {ask}¢   edge +{p['run_edge']:>4.1f}r   "
+        print(f"  {p['label']:<{name_w}}   {units}u  cost ${cost:>9,.2f}   "
+              f"ask {ask}¢   edge +{p['edge']:>4.1f}r   "
               f"payout ${payout:>10,.2f}  (+${profit:>9,.2f})")
     print(f"  {'TOTAL':<{name_w}}   {sum_units}u  cost ${total_cost:>9,.2f}                              "
           f"payout ${total_payout:>10,.2f}  (+${total_payout - total_cost:>9,.2f})")
@@ -659,6 +771,15 @@ def _log_record(r):
             "bet_team": g["home_team"] if bet_side == "home" else g["away_team"],
             "bet_units": _units_for_run_edge(abs(redge)),
         })
+    tp = total_play(r)
+    if tp is not None:
+        rec.update({
+            "total_market": _r(tp["market_total"], 2),
+            "total_side": tp["side"],
+            "total_line": tp["line"],
+            "total_edge": _r(tp["edge"]),
+            "total_units": tp["units"],
+        })
     return rec
 
 
@@ -683,6 +804,7 @@ def predict_slate(date=None, use_agent=True, log=False):
 
     games = mlb.get_schedule(date)
     kalshi_markets = _fetch_kalshi_winner_markets(date)
+    kalshi_totals = _fetch_kalshi_total_markets(date)
     calib = calibration.load()
     calib_note = f"calibrated (A={calib[0]:.3f}, B={calib[1]:+.3f})" if calib else "uncalibrated"
     print(f"Slate for {date} ({len(games)} games)  [{calib_note}]\n")
@@ -697,6 +819,7 @@ def predict_slate(date=None, use_agent=True, log=False):
             print(f"  {g['away_team']} @ {g['home_team']}: SKIP ({type(e).__name__}: {e})\n")
             continue
         _attach_kalshi(r, kalshi_markets)
+        _attach_kalshi_total(r, kalshi_totals)
         results.append(r)
         print_game(r)
     print_recommended_plays(results)
