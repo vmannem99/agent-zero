@@ -692,7 +692,10 @@ def print_recommended_plays(results):
                           "edge": pk["run_edge"], "units": _units_for_run_edge(pk["run_edge"])})
         tp = total_play(r)
         if tp and tp["units"] and tp["ask"]:
-            plays.append({"label": f"{tp['side']} {tp['line']:g}", "ask": tp["ask"],
+            g = r["game"]
+            a = KALSHI_TEAM_CODE.get(g.get("away_team_id")) or g["away_team"][:3].upper()
+            h = KALSHI_TEAM_CODE.get(g.get("home_team_id")) or g["home_team"][:3].upper()
+            plays.append({"label": f"{a}@{h} {tp['side']} {tp['line']:g}", "ask": tp["ask"],
                           "edge": tp["edge"], "units": tp["units"]})
     plays = [p for p in plays if p["units"] > 0]
     plays.sort(key=lambda p: p["edge"], reverse=True)
