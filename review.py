@@ -380,10 +380,10 @@ def predictions_from_log(date):
     return recs
 
 
-def plays_from_log(date):
+def plays_from_log(date, include_totals=True):
     """Summary of the recommended plays in logs/predict-<date>.json: the game,
     the team to pick, and the units. Bets only (units > 0), biggest first.
-    Returns the list of play dicts."""
+    Set include_totals=False for moneyline plays only. Returns the play dicts."""
     path = os.path.join(predict.LOG_DIR, f"predict-{date}.json")
     if not os.path.exists(path):
         print(f"No prediction log at {path}  (run: python predict.py {date} --log)")
@@ -404,7 +404,7 @@ def plays_from_log(date):
                           "units": units, "edge": rec.get("run_edge") or 0})
         # Totals (over/under) play
         t_units = rec.get("total_units") or 0
-        if t_units > 0:
+        if include_totals and t_units > 0:
             tag = "O" if rec.get("total_side") == "over" else "U"
             pick = f"{tag}{rec.get('total_line'):g}"
             plays.append({"game": game, "pick": pick,
@@ -445,6 +445,8 @@ def main():
     p.add_argument("--history", action="store_true",
                    help="Print the running results history (logs/results.json): "
                         "per-day and cumulative model record, bets record, and net units.")
+    p.add_argument("--no-totals", action="store_true",
+                   help="With --plays, list moneyline plays only (skip over/unders).")
     args = p.parse_args()
     if args.history:
         show_history()
@@ -454,7 +456,7 @@ def main():
     if args.predictions:
         predictions_from_log(args.date)
     elif args.plays:
-        plays_from_log(args.date)
+        plays_from_log(args.date, include_totals=not args.no_totals)
     elif args.from_log:
         review_from_log(args.date)
     else:

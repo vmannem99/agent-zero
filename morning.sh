@@ -14,7 +14,7 @@ OUT="logs/morning-$TODAY.log"
 
 YDAY=$($PY review.py "$YESTERDAY" --from-log 2>&1) || true   # scores + records yesterday
 $PY predict.py "$TODAY" --log >/dev/null 2>&1 || true
-PLAYS=$($PY review.py "$TODAY" --plays 2>&1) || true
+PLAYS=$($PY review.py "$TODAY" --plays --no-totals 2>&1) || true   # moneyline only to Discord
 LIFETIME=$($PY review.py --history 2>&1 | tail -1) || true   # cumulative model%/bets%/net
 
 # Build the notification: today's plays, yesterday's result, lifetime PnL.

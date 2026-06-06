@@ -261,6 +261,45 @@ def print_margin_report(rows, bins=10):
     print()
 
 
+def print_totals_report(rows, bins=8):
+    """Projected total (μ_home+μ_away) vs ACTUAL total runs: bias, MAE,
+    correlation, and a reliability table binned by projected total."""
+    n = len(rows)
+    print()
+    print("=" * 72)
+    print(f"TOTALS — projected total vs. actual total runs ({n} games)")
+    print("=" * 72)
+    if not n:
+        print("  no games")
+        return
+    proj = [r["mu_home"] + r["mu_away"] for r in rows]
+    act = [r["actual_home"] + r["actual_away"] for r in rows]
+    bias = sum(p - a for p, a in zip(proj, act)) / n          # + => over-projects
+    mae = sum(abs(p - a) for p, a in zip(proj, act)) / n
+    over_rate = sum(1 for p, a in zip(proj, act) if a > p) / n  # actual exceeded proj
+    print(f"  mean projected total : {sum(proj)/n:.2f}")
+    print(f"  mean actual total    : {sum(act)/n:.2f}")
+    print(f"  bias (proj − actual) : {bias:+.2f}   ({'over' if bias>0 else 'under'}-projects)")
+    print(f"  MAE                  : {mae:.2f} runs")
+    print(f"  actual > projected   : {over_rate*100:.0f}% of games")
+    rp = _pearson(proj, act)
+    print(f"  Pearson r            : {rp:+.3f}" if rp is not None else "  Pearson r: n/a")
+    print()
+    print(f"  {'proj total':<12} {'n':>4}  {'mean proj':>9}  {'mean actual':>11}  {'diff':>7}")
+    print(f"  {'-'*12} {'-'*4}  {'-'*9}  {'-'*11}  {'-'*7}")
+    # Fixed-width run buckets from 6 to 14.
+    edges = [0, 7, 8, 9, 10, 11, 100]
+    labels = ["<7", "7-8", "8-9", "9-10", "10-11", "11+"]
+    for i in range(len(edges) - 1):
+        b = [r for r, p in zip(rows, proj) if edges[i] <= p < edges[i+1]]
+        if not b:
+            continue
+        mp = sum(x["mu_home"] + x["mu_away"] for x in b) / len(b)
+        ma = sum(x["actual_home"] + x["actual_away"] for x in b) / len(b)
+        print(f"  {labels[i]:<12} {len(b):>4}  {mp:>9.2f}  {ma:>11.2f}  {ma-mp:>+7.2f}")
+    print()
+
+
 def main():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -277,6 +316,9 @@ def main():
     p.add_argument("--margin", action="store_true",
                    help="Also print a table binning games by win prob and comparing "
                         "the implied run margin to the actual average run margin.")
+    p.add_argument("--totals", action="store_true",
+                   help="Also print projected-total vs actual-total stats "
+                        "(bias, MAE, reliability) to evaluate the over/under model.")
     args = p.parse_args()
     start = datetime.date.fromisoformat(args.start)
     end = datetime.date.fromisoformat(args.end)
@@ -285,6 +327,8 @@ def main():
     print_report(rows, stats)
     if args.margin:
         print_margin_report(rows)
+    if args.totals:
+        print_totals_report(rows)
 
     if args.fit_calibration:
         if len(rows) < 2:
