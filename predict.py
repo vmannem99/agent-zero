@@ -1,4 +1,4 @@
-"""MLB slate predictor: ERA + BvP only.
+"""MLB slate predictor: pitcher talent (FIP + recent form) + BvP, Statcast-adjusted.
 
 For each scheduled game on a date:
   - Predicted starting lineup = top 9 batters by PA in team's last 14 days
@@ -6,9 +6,19 @@ For each scheduled game on a date:
   - Starter expected IP       = season IP / GS
   - Bullpen expected IP       = max(0, 9 - SP_IP)
 
-  runs_vs_SP = (SP_ERA / 9) * SP_IP * (lineup_OPS_vs_SP / 0.715)
-  runs_vs_BP = (BP_ERA / 9) * BP_IP * (lineup_OPS_vs_BP / 0.715)
+  runs_vs_SP = (SP_RATE / 9) * SP_IP * (lineup_OPS_vs_SP / 0.715)
+  runs_vs_BP = (BP_RATE / 9) * BP_IP * (lineup_OPS_vs_BP / 0.715)
   μ_team     = runs_vs_SP + runs_vs_BP
+
+Pitcher RATE (#2) is no longer raw ERA. It blends FIP (component ERA from
+HR/BB/HBP/K, less luck-driven than ERA) with ERA, then blends that season number
+with the same metric over the pitcher's last few starts (recent form, computed
+point-in-time from the game log). Starters get recent form; the bullpen uses
+season only. See pitcher_talent_rate().
+
+Statcast (#4): each batter's offensive baseline and each pitcher's rate are
+multiplied by a clamped est_woba/woba luck factor from Baseball Savant — strips
+the over/under-performance that raw OPS and FIP can't see. See savant_client.
 
 Lineup OPS vs a pitcher is the mean across the predicted lineup of each
 batter's expected OPS, where that per-batter number is the career BvP OPS
@@ -31,6 +41,7 @@ from scipy import stats, optimize
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src", "clients"))
 import mlb_client as mlb
+import savant_client as savant
 from kalshi_client import KalshiClient
 from agent import agent_adjust, apply_delta
 import calibration
@@ -101,6 +112,25 @@ LOOKBACK_DAYS = 14
 # of prior. A batter needs BVP_PRIOR_AB head-to-head ABs for half-weight on BvP.
 BVP_PRIOR_AB = 20
 LINES = (7.5, 8.5, 9.5, 10.5)
+
+# --- #2 Pitcher talent: component ERA (FIP) + recent form ---
+# FIP = (13·HR + 3·(BB+HBP) − 2·K) / IP + FIP_CONSTANT. The constant lifts FIP
+# onto the ERA run scale (league FIP ≈ league ERA); ~3.15 is typical for modern
+# MLB. A pitcher's season rate blends FIP with ERA (FIP_WEIGHT toward FIP);
+# starters then blend that with the same metric over their last few starts.
+# Set FIP_WEIGHT=0 to recover raw ERA, RECENT_FORM_WEIGHT=0 to drop recent form.
+FIP_CONSTANT = 3.15
+FIP_WEIGHT = 0.5            # season rate = FIP_WEIGHT·FIP + (1−FIP_WEIGHT)·ERA
+RECENT_FORM_STARTS = 5      # how many recent starts define "recent form"
+RECENT_FORM_WEIGHT = 0.35   # rate = (1−w)·season + w·recent  (0 disables)
+MIN_RECENT_IP = 10.0        # need this many recent IP before trusting recent form
+
+# --- #4 Statcast luck correction (est_woba / woba from Baseball Savant) ---
+# The clamped factor is interpolated toward 1.0 by these weights, so 0 disables
+# the signal and 1 applies it in full. Batter factor scales his OPS baseline;
+# pitcher factor scales his run rate (both for SP and each reliever).
+STATCAST_BATTER_WEIGHT = 1.0
+STATCAST_PITCHER_WEIGHT = 1.0
 
 # --- Recommended play sizing ---
 UNIT_SIZE_DOLLARS = 150.0  # what 1 unit means in $; edit to your bankroll
@@ -178,14 +208,24 @@ def _batter_prior_ops(batter_id, pitcher_id, season):
     """Baseline OPS to shrink BvP toward: the batter's OPS vs the pitcher's
     throwing hand (platoon split), since splits are large and systematic.
     Falls back to overall season OPS when the split is unavailable (no PA vs
-    that hand yet, or unknown pitcher hand), then None."""
+    that hand yet, or unknown pitcher hand), then None.
+
+    The chosen baseline is scaled by the batter's Statcast luck factor (#4) so a
+    hitter whose results outran his contact quality is regressed toward what he
+    actually earned. BvP itself (small head-to-head sample) is left untouched —
+    only this talent prior is de-lucked."""
     hand = mlb.get_pitcher_hand(pitcher_id) if pitcher_id else None
+    base = None
     if hand:
         split, _ = mlb.get_batter_split_with_fallback(batter_id, season, hand)
         if split.get("ops") is not None:
-            return split["ops"]
-    season_line, _ = mlb.get_batter_season_with_fallback(batter_id, season)
-    return season_line.get("ops")
+            base = split["ops"]
+    if base is None:
+        season_line, _ = mlb.get_batter_season_with_fallback(batter_id, season)
+        base = season_line.get("ops")
+    if base is None:
+        return None
+    return base * _statcast_batter_mult(batter_id, season)
 
 
 def _batter_ops_vs(batter_id, pitcher_id, season):
@@ -227,11 +267,12 @@ def lineup_ops_vs(batter_ids, pitcher_id, season):
 
 
 def bullpen_era_and_ops(reliever_appearances, batter_ids, season):
-    """Appearance-weighted bullpen ERA, and AB-weighted lineup OPS vs that pen.
+    """Appearance-weighted bullpen run RATE, and AB-weighted lineup OPS vs pen.
 
     reliever_appearances: [(pitcher_id, appearance_count), ...]
-    For ERA, individual relievers fall back to prior season if current is empty;
-    if no season has data, that reliever contributes LEAGUE_BP_ERA.
+    Each reliever's rate is the FIP/ERA blend (season only — no recent form for
+    the pen) times his Statcast luck factor. Relievers fall back to prior season
+    if current is empty; if no season has data, they contribute LEAGUE_BP_ERA.
     """
     if not reliever_appearances:
         return LEAGUE_BP_ERA, LEAGUE_OPS, 0
@@ -242,10 +283,11 @@ def bullpen_era_and_ops(reliever_appearances, batter_ids, season):
     total_ab = 0
     for pid, appearances in reliever_appearances:
         line, _ = mlb.get_pitcher_season_with_fallback(pid, season)
-        era = _to_float(line.get("era"))
-        if era is None:
-            era = LEAGUE_BP_ERA
-        weighted_era_num += era * appearances
+        rate = _season_rate(line)
+        if rate is None:
+            rate = LEAGUE_BP_ERA
+        rate *= _statcast_pitcher_mult(pid, season)
+        weighted_era_num += rate * appearances
         era_w += appearances
         # Appearance-weight each reliever's lineup OPS (BvP blended w/ the
         # batters' split vs THIS reliever's hand).
@@ -293,20 +335,107 @@ def _to_float(x):
         return None
 
 
-def compute_team_runs(*, batter_ids, opp_starter_id, opp_relievers, season):
+def _statcast_batter_mult(batter_id, season):
+    """Clamped est_woba/woba luck factor for a hitter, interpolated toward 1.0
+    by STATCAST_BATTER_WEIGHT. Multiplies his OPS baseline. 1.0 = no change."""
+    if STATCAST_BATTER_WEIGHT <= 0 or not batter_id:
+        return 1.0
+    f = savant.batter_xwoba_factor(batter_id, season)
+    return 1.0 + STATCAST_BATTER_WEIGHT * (f - 1.0)
+
+
+def _statcast_pitcher_mult(pitcher_id, season):
+    """Clamped est_woba/woba-allowed luck factor for a pitcher, interpolated
+    toward 1.0 by STATCAST_PITCHER_WEIGHT. Multiplies his run rate. 1.0 = no
+    change; <1 regresses a lucky-against line up... (see savant_client)."""
+    if STATCAST_PITCHER_WEIGHT <= 0 or not pitcher_id:
+        return 1.0
+    f = savant.pitcher_xwoba_factor(pitcher_id, season)
+    return 1.0 + STATCAST_PITCHER_WEIGHT * (f - 1.0)
+
+
+def _fip(hr, bb, hbp, k, ip):
+    """Fielding-Independent Pitching on the ERA scale, or None if no IP."""
+    if not ip or ip <= 0:
+        return None
+    return (13 * hr + 3 * (bb + hbp) - 2 * k) / ip + FIP_CONSTANT
+
+
+def _blend_fip_era(fip, era):
+    """FIP_WEIGHT toward FIP; whichever exists if only one does; None if neither."""
+    if fip is None:
+        return era
+    if era is None:
+        return fip
+    return FIP_WEIGHT * fip + (1 - FIP_WEIGHT) * era
+
+
+def _season_rate(season_line):
+    """Blended FIP/ERA run rate from a season pitching line, or None."""
+    if not season_line:
+        return None
+
+    def _i(key):
+        try:
+            return int(season_line.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    ip = _ip_to_true(season_line.get("inningsPitched"))
+    fip = _fip(_i("homeRuns"), _i("baseOnBalls"), _i("hitByPitch"),
+               _i("strikeOuts"), ip)
+    return _blend_fip_era(fip, _to_float(season_line.get("era")))
+
+
+def _recent_rate(pitcher_id, season, before_date):
+    """Blended FIP/ERA over the pitcher's last RECENT_FORM_STARTS starts before
+    `before_date` (point-in-time). None if too few recent innings."""
+    log = mlb.get_pitcher_gamelog(pitcher_id, season, before_date=before_date)
+    if not log:
+        return None
+    recent = log[-RECENT_FORM_STARTS:]
+    ip = sum(g["ip"] for g in recent)
+    if ip < MIN_RECENT_IP:
+        return None
+    fip = _fip(sum(g["hr"] for g in recent), sum(g["bb"] for g in recent),
+               sum(g["hbp"] for g in recent), sum(g["k"] for g in recent), ip)
+    era = 9.0 * sum(g["er"] for g in recent) / ip
+    return _blend_fip_era(fip, era)
+
+
+def pitcher_talent_rate(pitcher_id, season_line, season, before_date=None,
+                        use_recent=True):
+    """Run rate (ERA scale) for a pitcher: season FIP/ERA blend, optionally
+    nudged toward recent-form FIP/ERA. None if the season line has no usable
+    rate (caller substitutes a league fallback)."""
+    rate = _season_rate(season_line)
+    if rate is None:
+        return None
+    if use_recent and before_date and pitcher_id and RECENT_FORM_WEIGHT > 0:
+        recent = _recent_rate(pitcher_id, season, before_date)
+        if recent is not None:
+            rate = (1 - RECENT_FORM_WEIGHT) * rate + RECENT_FORM_WEIGHT * recent
+    return rate
+
+
+def compute_team_runs(*, batter_ids, opp_starter_id, opp_relievers, season, date=None):
     """Returns dict with μ broken into SP and BP components, plus diagnostics."""
     sp_season, sp_season_used = (
         mlb.get_pitcher_season_with_fallback(opp_starter_id, season)
         if opp_starter_id else ({}, None)
     )
-    sp_era = _to_float(sp_season.get("era"))
+    # Starter run rate = FIP/ERA blend, nudged by recent form (point-in-time as
+    # of the game date), then scaled by the starter's Statcast luck factor.
+    sp_rate = pitcher_talent_rate(opp_starter_id, sp_season, season,
+                                  before_date=date, use_recent=True)
     sp_ip = _starter_ip_per_start(sp_season)
-    sp_era_fallback = sp_era is None
+    sp_era_fallback = sp_rate is None
     sp_ip_fallback = sp_ip is None
-    if sp_era is None:
-        sp_era = LEAGUE_ERA
+    if sp_rate is None:
+        sp_rate = LEAGUE_ERA
     if sp_ip is None:
         sp_ip = LEAGUE_IP_PER_START
+    sp_rate *= _statcast_pitcher_mult(opp_starter_id, season)
 
     sp_ops, sp_ab = lineup_ops_vs(batter_ids, opp_starter_id, season)
     bp_era, bp_ops, bp_ab = bullpen_era_and_ops(opp_relievers, batter_ids, season)
@@ -314,13 +443,15 @@ def compute_team_runs(*, batter_ids, opp_starter_id, opp_relievers, season):
     sp_factor = sp_ops / LEAGUE_OPS
     bp_factor = bp_ops / LEAGUE_OPS
 
-    runs_vs_sp = (sp_era / 9.0) * sp_ip * sp_factor
+    runs_vs_sp = (sp_rate / 9.0) * sp_ip * sp_factor
     bp_ip = max(0.0, 9.0 - sp_ip)
     runs_vs_bp = (bp_era / 9.0) * bp_ip * bp_factor
 
     return {
         "mu": runs_vs_sp + runs_vs_bp,
-        "sp_era": sp_era, "sp_ip": sp_ip, "sp_ops": sp_ops, "sp_ab": sp_ab,
+        # "sp_era"/"bp_era" now hold the blended, Statcast-adjusted run RATE
+        # (kept under the old keys so logging/review keep working).
+        "sp_era": sp_rate, "sp_ip": sp_ip, "sp_ops": sp_ops, "sp_ab": sp_ab,
         "sp_season_used": sp_season_used,
         "sp_era_fallback": sp_era_fallback,
         "sp_ip_fallback": sp_ip_fallback,
@@ -475,12 +606,14 @@ def predict_game(g, season, use_agent=True):
         opp_starter_id=g["away_starter_id"],
         opp_relievers=away_pen,
         season=season,
+        date=g["date"],
     )
     away = compute_team_runs(
         batter_ids=away_lineup,
         opp_starter_id=g["home_starter_id"],
         opp_relievers=home_pen,
         season=season,
+        date=g["date"],
     )
 
     # Park scales the run environment for both teams equally (same stadium).

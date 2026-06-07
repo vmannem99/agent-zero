@@ -21,6 +21,7 @@ get_balance.py        prints current Kalshi balance
 logs/                 predict.py --log writes predict-<date>.json here
 src/clients/
   mlb_client.py       thin wrapper around statsapi.mlb.com (in-process cache)
+  savant_client.py    Baseball Savant expected-stats (xwOBA luck factors); CSV + cache
   kalshi_client.py    Kalshi REST client; RSA-PSS signed requests
 src/data/
   park_factors.json   standalone data file; NOT used — the model uses the
@@ -67,19 +68,31 @@ For each game on the slate:
 3. Starter expected IP = season IP / GS (league fallback 5.3).
 4. Hitting: each batter's OPS vs. a pitcher = career BvP OPS shrunk toward the
    batter's season OPS by `BVP_PRIOR_AB` (=20) at-bats; lineup OPS = the mean
-   across the 9. Falls back to league OPS when a batter has neither.
-5. `runs_vs_SP = (SP_ERA / 9) * SP_IP * (lineup_OPS_vs_SP / 0.715)`; same shape
+   across the 9. Falls back to league OPS when a batter has neither. The OPS
+   *baseline* (not the BvP sample) is scaled by the batter's **Statcast luck
+   factor** `est_woba/woba` (#4, clamped, `STATCAST_BATTER_WEIGHT`).
+5. **Pitcher rate (`SP_RATE`/`BP_RATE`)** is not raw ERA (#2). It's a FIP/ERA
+   blend (`FIP_WEIGHT`) — FIP = `(13·HR + 3·(BB+HBP) − 2·K)/IP + FIP_CONSTANT`,
+   less luck-driven than ERA — and for *starters* that season number is then
+   blended toward the same metric over their last `RECENT_FORM_STARTS` starts
+   (`RECENT_FORM_WEIGHT`, recent form, computed point-in-time from the game log).
+   The bullpen uses season only. The rate is then scaled by the pitcher's
+   Statcast `est_woba/woba`-allowed factor (#4, `STATCAST_PITCHER_WEIGHT`).
+6. `runs_vs_SP = (SP_RATE / 9) * SP_IP * (lineup_OPS_vs_SP / 0.715)`; same shape
    for the pen with `BP_IP = 9 - SP_IP`. `μ_team` is then scaled by the home
    stadium's **park factor** (`PARK_FACTORS`, keyed by home team id).
-6. Win prob via `Skellam(μ_home, μ_away)` **conditioned on a decided game**
+7. Win prob via `Skellam(μ_home, μ_away)` **conditioned on a decided game**
    (tie mass is split via `P(home)/(P(home)+P(away))`, not dumped on the away
    side); totals via `Poisson(μ_home + μ_away)` at lines 7.5/8.5/9.5/10.5.
-7. If `calibration.json` exists, the raw win prob is Platt-scaled before use
+8. If `calibration.json` exists, the raw win prob is Platt-scaled before use
    (`calibration.apply`), then the agent layer may nudge it.
 
 Top-of-file constants: `LEAGUE_*` fallbacks, `BVP_PRIOR_AB`, `PARK_FACTORS`,
-`RUN_EDGE_LADDER` / `MIN_RUN_EDGE`. Conversion helpers `devig`, `implied_margin`,
-and `run_edge` turn Kalshi prices into implied run margins and edges.
+`RUN_EDGE_LADDER` / `MIN_RUN_EDGE`, the **pitcher-talent** knobs (`FIP_CONSTANT`,
+`FIP_WEIGHT`, `RECENT_FORM_STARTS`, `RECENT_FORM_WEIGHT`, `MIN_RECENT_IP`) and the
+**Statcast** weights (`STATCAST_BATTER_WEIGHT`, `STATCAST_PITCHER_WEIGHT`) — set
+any weight to 0 to ablate that signal. Conversion helpers `devig`,
+`implied_margin`, and `run_edge` turn Kalshi prices into implied run margins.
 
 ## Calibration (calibration.py / backtest.py)
 

@@ -64,6 +64,7 @@ data/*.db
 data/*.db-journal
 data/*.csv
 data/*.pkl
+data/cache/
 
 # Flask stuff:
 instance/

@@ -8,10 +8,13 @@ Outputs:
   - Log-loss   (lower is better)
   - Reliability table: model_p bucketed into deciles vs actual win rate
 
-NOTE on point-in-time correctness: pitcher season stats are fetched as of NOW,
-not as of the prediction date. Backtesting a June game uses end-of-season ERA,
-which is mildly optimistic. Lineup/bullpen/BvP usage is already date-windowed
-by predict.py, so most of the model is honest — only season ERA/IP leaks.
+NOTE on point-in-time correctness: pitcher SEASON stats (FIP/ERA/IP) and the
+Statcast est_woba/woba luck factors are fetched as of NOW, not as of the
+prediction date, so backtesting a June game uses end-of-season versions — mildly
+optimistic. Lineup/bullpen/BvP usage IS date-windowed, and the recent-form
+component of the pitcher rate is computed point-in-time (game-log filtered to
+starts before the game date), so those parts are honest — only the season-level
+rate/IP and the season Statcast factors leak.
 
 Usage:
   python backtest.py                              # last 31 days through yesterday

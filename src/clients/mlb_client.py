@@ -99,6 +99,69 @@ def get_pitcher_season(pitcher_id, season):
     return {}
 
 
+def get_pitcher_gamelog(pitcher_id, season, before_date=None):
+    """Per-start pitching lines for a season, oldest first.
+
+    Each entry: {date, ip, er, k, bb, hr, hbp} with ip as a true float (thirds
+    decoded). Used to compute recent-form FIP/ERA. Pass `before_date`
+    (YYYY-MM-DD) to keep it point-in-time correct in backtests — only games
+    strictly before that date are returned. Empty list if unavailable.
+    """
+    if not pitcher_id:
+        return []
+    try:
+        data = _get(f"/people/{pitcher_id}/stats", {
+            "stats": "gameLog",
+            "group": "pitching",
+            "season": season,
+        })
+    except requests.HTTPError:
+        return []
+    out = []
+    for s in data.get("stats", []):
+        for split in s.get("splits", []):
+            d = split.get("date")
+            if before_date and d and d >= before_date:
+                continue
+            st = split.get("stat", {}) or {}
+
+            def _i(key):
+                try:
+                    return int(st.get(key, 0) or 0)
+                except (TypeError, ValueError):
+                    return 0
+
+            ip = st.get("inningsPitched")
+            out.append({
+                "date": d,
+                "ip": _ip_to_true(ip) or 0.0,
+                "er": _i("earnedRuns"),
+                "k": _i("strikeOuts"),
+                "bb": _i("baseOnBalls"),
+                "hr": _i("homeRuns"),
+                "hbp": _i("hitByPitch"),
+            })
+    out.sort(key=lambda x: x["date"] or "")
+    return out
+
+
+def _ip_to_true(ip_value):
+    """MLB API returns IP as X.Y where Y is thirds (.1=1/3, .2=2/3)."""
+    if ip_value is None:
+        return None
+    s = str(ip_value)
+    if "." in s:
+        whole, frac = s.split(".")
+        try:
+            return int(whole) + int(frac) / 3.0
+        except ValueError:
+            return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
 def get_pitcher_season_with_fallback(pitcher_id, season, max_lookback=3):
     """Walk back up to max_lookback seasons until we find one with a real ERA.
 
